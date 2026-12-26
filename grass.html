@@ -1,0 +1,223 @@
+<!doctype html>
+<!--
+  WALKABLE GRASS FIELD (one file, uses three.js r128 from a CDN)
+  Computer: WASD or arrow keys to walk, Shift to run, drag to look.
+  Phone: hold the left half and slide to walk, drag the right half to look.
+  A full day takes 3 minutes (change DAY_SECONDS).
+  In your game: groundHeight(x, z) tells you where the ground is,
+  and setHour(21) jumps to a time of day.
+-->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grass field</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;touch-action:none;background:#b8d4ea}canvas{display:block}</style>
+</head><body>
+<pre id="err" hidden style="position:fixed;inset:0;margin:0;padding:24px;white-space:pre-wrap;background:#300;color:#fff"></pre>
+<script>
+// ---- ERRORS: if anything breaks, say what it was on screen ----
+function fail(m){const b=document.getElementById('err');b.hidden=false;b.textContent='Grass field stopped working:\n\n'+m}
+addEventListener('error',e=>fail(e.message));
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" onerror="fail('Could not load three.js. Check the internet connection.')"></script>
+<script>
+try{
+const phone=matchMedia('(pointer:coarse)').matches;
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,phone?1.25:1.5));
+document.body.appendChild(renderer.domElement);
+renderer.debug.onShaderError=()=>fail('A shader failed to compile on this device.');
+renderer.domElement.addEventListener('webglcontextlost',()=>fail('The graphics card reset. Reload the page.'));
+const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(70,1,0.1,300);
+camera.rotation.order='YXZ';
+function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+// ---- GROUND SHAPE: rolling hills (same formula in JS and shaders) ----
+const groundHeight=(x,z)=>Math.sin(x*0.07)*Math.cos(z*0.05)*1.6+Math.sin((x+z)*0.13)*0.5;
+const shared={time:{value:0},player:{value:new THREE.Vector2()},
+  sunDir:{value:new THREE.Vector3(0,1,0)},
+  trail:{value:Array.from({length:16},()=>new THREE.Vector3(0,0,-100))}}; // footsteps: x, z, time
+const common=`
+uniform float time; uniform vec2 player; uniform vec3 sunDir;
+float dayAmt(){return smoothstep(-.12,.3,sunDir.y);}
+float duskAmt(){return 1.-smoothstep(0.,.4,abs(sunDir.y));}
+vec3 horizon(){return mix(mix(vec3(.025,.04,.08),vec3(.74,.80,.82),dayAmt()),vec3(.95,.48,.24),duskAmt()*.75);}
+vec3 light(){return mix(vec3(.24,.36,.66),vec3(1.),dayAmt())*mix(vec3(1.),vec3(1.2,.82,.58),duskAmt());}
+float groundH(vec2 p){return sin(p.x*.07)*cos(p.y*.05)*1.6+sin((p.x+p.y)*.13)*.5;}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  #define H(v) fract(sin(dot(v,vec2(12.9898,78.233)))*43758.5453)
+  return mix(mix(H(i),H(i+vec2(1,0)),f.x),mix(H(i+vec2(0,1)),H(i+vec2(1,1)),f.x),f.y);}
+vec3 haze(vec3 c,float d){return mix(c*light(),horizon(),smoothstep(14.,55.,d));}
+`;
+
+// ---- GROUND ----
+const groundGeo=new THREE.PlaneGeometry(140,140,140,140).rotateX(-Math.PI/2);
+const ground=new THREE.Mesh(groundGeo,new THREE.ShaderMaterial({uniforms:shared,
+vertexShader:common+`varying vec3 w;
+void main(){vec4 p=modelMatrix*vec4(position,1.);p.y=groundH(p.xz);w=p.xyz;gl_Position=projectionMatrix*viewMatrix*p;}`,
+fragmentShader:common+`varying vec3 w;
+void main(){vec3 c=mix(vec3(.09,.15,.04),vec3(.23,.30,.09),noise(w.xz*.35))*(.75+.5*noise(w.xz*7.));
+gl_FragColor=vec4(haze(c,distance(w.xz,player)),1.);}`}));
+ground.frustumCulled=false;scene.add(ground);
+
+// ---- GRASS: blades repeat around the player, so the field never ends ----
+function grass(count,size,width,tall){
+  const base=new THREE.PlaneGeometry(1,1,1,5).translate(0,0.5,0);
+  const geo=new THREE.InstancedBufferGeometry();
+  geo.index=base.index;geo.setAttribute('position',base.attributes.position);
+  const data=new Float32Array(count*4);
+  // real grass grows in tufts, so blades cluster around shared centres
+  let cx=0,cz=0,ch=0;
+  for(let i=0;i<count;i++){
+    if(i%14===0){cx=Math.random()*size;cz=Math.random()*size;ch=Math.random()}
+    const a=Math.random()*6.283,d=Math.sqrt(Math.random())*(size<50?0.3:2.2);
+    data.set([cx+Math.cos(a)*d,cz+Math.sin(a)*d,Math.min(1,ch*0.7+Math.random()*0.3),a+(Math.random()-0.5)*2],i*4);
+  }
+  geo.setAttribute('blade',new THREE.InstancedBufferAttribute(data,4));
+  geo.instanceCount=count;
+  const mesh=new THREE.Mesh(geo,new THREE.ShaderMaterial({side:THREE.DoubleSide,defines:size<50?{TRAIL:1}:{},
+  uniforms:Object.assign({size:{value:size},width:{value:width},tall:{value:tall}},shared),
+  vertexShader:common+`attribute vec4 blade; uniform float size,width,tall;
+  uniform vec3 trail[16];
+  varying float y,tone,dist,across,glow;
+  void main(){
+    vec2 root=mod(blade.xy-player+size*.5,size)-size*.5+player;
+    y=position.y; tone=noise(root*.25)+blade.z*.35;
+    float edge=1.-smoothstep(size*.38,size*.5,distance(root,player)); // shrink at the edge
+    float h=tall*(.55+blade.z*.7)*(.7+noise(root*.4)*.6)*edge;
+    float side=position.x*width*(.6+fract(blade.w*7.)*.8)*(1.-pow(y,2.2)*.97);
+    across=position.x*2.;
+    vec3 p=vec3(root.x+cos(blade.w)*side,groundH(root)+y*h,root.y+sin(blade.w)*side);
+    // SWAY: slow swell + rolling gusts + quick flutter, each blade slightly different
+    vec2 wind=vec2(.83,.55), side2=vec2(-wind.y,wind.x);
+    float swell=sin(dot(root,wind)*.35-time*1.5+noise(root*.15)*3.);
+    float gust=smoothstep(.35,.85,noise(root*.09-wind*time*.9));
+    float flutter=sin(time*(5.+blade.z*3.)+blade.z*40.);
+    vec2 bend=wind*(.12+swell*.1+gust*.4+flutter*.04*(.3+gust))
+      +side2*(sin(time*1.7+blade.z*20.)*.08+flutter*gust*.07)
+      +vec2(-sin(blade.w),cos(blade.w))*.14;   // natural droop
+    // FEET: your legs brush blades aside, each step presses them flat
+    float d=distance(root,player);
+    vec2 away=(root-player)/max(d,.001);
+    vec2 push=away*(1.-smoothstep(.15,.7,d))*.9;
+    float flatten=0.;
+    #ifdef TRAIL
+    for(int i=0;i<16;i++){
+      vec2 v=root-trail[i].xy; float fd=length(v), age=time-trail[i].z;
+      if(fd>1.2||age>9.) continue;
+      vec2 out2=v/max(fd,.001);
+      float press=(1.-smoothstep(.14,.42,fd))*(1.-smoothstep(1.5,9.,age))*smoothstep(0.,.12,age);
+      if(press>flatten){flatten=press; push+=out2*press*.8;}
+      // shockwave: nearby blades get knocked outward and wobble back
+      push+=out2*sin(age*13.-fd*7.)*exp(-age*3.)*(1.-smoothstep(.2,1.2,fd))*.55;
+    }
+    #endif
+    // bend as an arc, so blades lean over without stretching
+    vec2 lean=(bend*(1.-flatten*.8)+push)*y*y;
+    float l=min(length(lean),1.35);
+    p.xz+=lean/max(length(lean),.001)*sin(l)*h;
+    p.y-=(1.-cos(l))*h*y+flatten*y*h*.55;
+    p.y=max(p.y,groundH(p.xz)+.02*y);
+    dist=d;
+    // sunlight shines through the blades when you face the sun
+    glow=pow(max(dot(normalize(p-cameraPosition),sunDir),0.),3.)*dayAmt();
+    gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);
+  }`,
+  fragmentShader:common+`varying float y,tone,dist,across,glow;
+  void main(){
+    vec3 tip=mix(vec3(.23,.37,.10),vec3(.47,.53,.20),smoothstep(.5,1.25,tone));
+    vec3 c=mix(vec3(.035,.07,.015),tip,smoothstep(0.,.9,y));  // shaded roots
+    c*=.86+.14*abs(across)+.12*across;                        // folded leaf shading
+    c+=vec3(.10,.12,.02)*(1.-smoothstep(0.,.18,abs(across)))*y; // centre vein
+    c+=vec3(.45,.48,.10)*glow*y*y;
+    gl_FragColor=vec4(haze(c,dist),1.);
+  }`}));
+  mesh.frustumCulled=false;scene.add(mesh);
+}
+grass(phone?32000:80000,24,0.028,0.5);  // close, thin blades
+grass(phone?18000:42000,100,0.11,0.55);   // far, wider blades
+// sky: hazy at the horizon, deeper blue overhead
+const sky=new THREE.Mesh(new THREE.SphereGeometry(200,24,16),new THREE.ShaderMaterial({side:THREE.BackSide,depthWrite:false,uniforms:shared,
+vertexShader:`varying vec3 v;void main(){v=position;gl_Position=projectionMatrix*viewMatrix*vec4(position+cameraPosition,1.);}`,
+fragmentShader:common+`varying vec3 v;void main(){vec3 d=normalize(v);
+vec3 top=mix(vec3(.005,.01,.035),vec3(.26,.47,.76),dayAmt());
+vec3 c=mix(horizon(),top,pow(max(d.y,0.),.55));
+float k=max(dot(d,sunDir),0.), m=max(dot(d,-sunDir),0.);
+c+=vec3(1.,.75,.45)*(pow(k,900.)*3.+pow(k,40.)*.4)*smoothstep(-.1,.05,sunDir.y); // sun
+c+=vec3(.8,.86,1.)*(smoothstep(.9993,.9996,m)+pow(m,200.)*.15)*(1.-dayAmt());     // moon
+// NIGHT SKY: round stars of different sizes and colours, plus the Milky Way
+float night=pow(1.-dayAmt(),4.)*smoothstep(0.,.25,d.y);
+float band=exp(-pow(dot(d,normalize(vec3(.6,.35,.72)))*4.5,2.));
+float cloud=noise(d.xy*9.+d.z*5.)*.6+noise(d.yz*27.)*.4;
+c+=vec3(.10,.11,.17)*band*smoothstep(.3,.85,cloud)*night;
+for(int i=0;i<3;i++){
+  float sc=i==0?60.:(i==1?130.:260.);
+  vec3 p=d*sc, id=floor(p);
+  vec3 rnd=fract(sin(vec3(dot(id,vec3(127.1,311.7,74.7)),dot(id,vec3(269.5,183.3,246.1)),dot(id,vec3(113.5,271.9,124.6))))*43758.5453);
+  float dist=length(p-id-.3-.4*rnd);
+  float keep=step(1.-(i==2?.10+band*.25:.07),fract(rnd.x*91.7));
+  float mag=pow(fract(rnd.y*47.3),4.)*1.3+.15;          // many faint, few bright
+  float tw=1.+sin(time*(2.+rnd.z*4.)+rnd.x*40.)*.3*(1.-d.y); // twinkle, more near horizon
+  vec3 tint=mix(vec3(.7,.8,1.),vec3(1.,.85,.68),rnd.z);
+  c+=tint*keep*mag*tw*night*(1.-smoothstep(0.,sc*.0028,dist))*(i==2?.55:1.);
+}
+gl_FragColor=vec4(c,1.);}`}));
+sky.frustumCulled=false;scene.add(sky);
+
+// ---- WALKING AND LOOKING ----
+const keys={},pos={x:0,z:0};let yaw=0,pitch=-0.12,walk=null,look=null,bob=0;
+addEventListener('keydown',e=>keys[e.code]=true);
+addEventListener('keyup',e=>keys[e.code]=false);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false;walk=look=null});
+const el=renderer.domElement;
+el.onpointerdown=e=>{
+  el.setPointerCapture(e.pointerId);
+  const p={id:e.pointerId,x:e.clientX,y:e.clientY,dx:0,dy:0};
+  if(e.pointerType==='touch'&&e.clientX<innerWidth/2)walk=p;else look=p;
+};
+el.onpointermove=e=>{
+  if(walk&&e.pointerId===walk.id){walk.dx=e.clientX-walk.x;walk.dy=e.clientY-walk.y}
+  if(look&&e.pointerId===look.id){
+    yaw-=(e.clientX-look.x)*0.004;pitch=Math.max(-1.2,Math.min(1.2,pitch-(e.clientY-look.y)*0.004));
+    look.x=e.clientX;look.y=e.clientY;
+  }
+};
+el.onpointerup=el.onpointercancel=e=>{if(walk&&e.pointerId===walk.id)walk=null;if(look&&e.pointerId===look.id)look=null};
+
+// ---- DAY / NIGHT ----
+const DAY_SECONDS=180; // length of one full day
+let hour=9;            // starting time, 0-24
+window.setHour=h=>{hour=h}; // for games: set the time of day
+// ---- EVERY FRAME ----
+const WALK=1.2,RUN=2.8; // metres per second (hold Shift to run)
+let last=0,vx=0,vz=0,step=0,sx=0,sz=0;
+renderer.setAnimationLoop(t=>{
+  const dt=Math.min(t-last,50)/1000;last=t;
+  const key=(a,b)=>keys[a]||keys[b]?1:0;
+  let f=key('KeyW','ArrowUp')-key('KeyS','ArrowDown'),s=key('KeyD','ArrowRight')-key('KeyA','ArrowLeft');
+  if(walk){f=-walk.dy/60;s=walk.dx/60}
+  const n=Math.max(1,Math.hypot(f,s)),top=(key('ShiftLeft','ShiftRight')?RUN:WALK)/n;
+  // speed up and slow down smoothly instead of instantly
+  const ease=1-Math.exp(-dt*7);
+  vx+=((-Math.sin(yaw)*f+Math.cos(yaw)*s)*top-vx)*ease;
+  vz+=((-Math.cos(yaw)*f-Math.sin(yaw)*s)*top-vz)*ease;
+  pos.x+=vx*dt;pos.z+=vz*dt;
+  const moving=Math.hypot(vx,vz);
+  bob+=moving*dt*4.2; // head bob follows the distance walked
+  if(Math.hypot(pos.x-sx,pos.z-sz)>0.6){ // one footstep, alternating left and right
+    const side=(step%2?1:-1)*0.17;
+    shared.trail.value[step++%16].set(pos.x+Math.cos(yaw)*side,pos.z-Math.sin(yaw)*side,t/1000);
+    sx=pos.x;sz=pos.z;
+  }
+  camera.position.set(pos.x,groundHeight(pos.x,pos.z)+1.6+Math.sin(bob)*0.03*Math.min(moving/WALK,1),pos.z);
+  camera.rotation.set(pitch,yaw,0);
+  hour=(hour+dt*24/DAY_SECONDS)%24;
+  const a=(hour-6)/24*Math.PI*2; // sunrise at 6, sunset at 18
+  shared.sunDir.value.set(-Math.cos(a)*0.6,Math.sin(a),-Math.cos(a)*0.8).normalize();
+  shared.time.value=t/1000;shared.player.value.set(pos.x,pos.z);
+  ground.position.set(Math.round(pos.x),0,Math.round(pos.z));
+  renderer.render(scene,camera);
+});
+}catch(e){fail(e.stack||e.message)}
+</script>
+</body></html>
